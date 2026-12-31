@@ -19,8 +19,14 @@ impl SystemdRegistrar {
 
     fn render_unit(spec: &ServiceSpec) -> String {
         let program = spec.program.display().to_string();
-        let args: Vec<String> = spec.args.iter().map(|a| shell_quote(a)).collect();
-        let exec_start = format!("{} {}", shell_quote(&program), args.join(" "));
+        // `$` is not doubled in the program path: systemd does not expand variables there,
+        // so `$$` would name a different file.
+        let args: Vec<String> = spec
+            .args
+            .iter()
+            .map(|a| systemd_quote(a).replace('$', "$$"))
+            .collect();
+        let exec_start = format!("{} {}", systemd_quote(&program), args.join(" "));
 
         format!(
             "[Unit]\nDescription=rebooted one-shot: {label}\nAfter=default.target\n\n[Service]\nType=oneshot\nExecStart={exec_start}\nStandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=default.target\n",
@@ -200,14 +206,16 @@ fn is_systemd_user_available() -> bool {
         .unwrap_or(false)
 }
 
-fn shell_quote(s: &str) -> String {
-    if s.chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '='))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', r"'\''"))
-    }
+/// Quotes one `ExecStart=` word; `$` is left to the caller.
+fn systemd_quote(s: &str) -> String {
+    let escaped = s
+        .replace('\\', r"\\")
+        .replace('"', r#"\""#)
+        .replace('\n', r"\n")
+        // systemd also ends a unit file line at a carriage return.
+        .replace('\r', r"\r")
+        .replace('%', "%%");
+    format!("\"{escaped}\"")
 }
 
 /// Quotes for `/bin/sh`, after cron has turned `\%` into `%`.

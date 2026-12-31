@@ -124,6 +124,54 @@ fn assert_cron_round_trip(name: &str, options: &[&str], args: &[&str]) {
     }
 }
 
+/// Makes `crontab -l` print `stdout` and `stderr` and exit 1; `crontab -` still works.
+fn fail_crontab_list(sandbox: &Sandbox, stdout: &str, stderr: &str) {
+    sandbox.fake(
+        "crontab",
+        &format!(
+            r#"[ "$1" = - ] && exec cat >"$SANDBOX/crontab"
+printf '%s' "{stdout}"
+echo "{stderr}" >&2
+exit 1"#
+        ),
+    );
+}
+
+#[test]
+fn crontab_unreadable_is_not_overwritten() {
+    let before = format!("{USER_CRONTAB}{ENTRY_A}");
+    for stdout in ["", "@daily partial"] {
+        let sandbox = with_crontab("cron_unreadable", &before);
+        fail_crontab_list(&sandbox, stdout, "crontab: cannot read: Permission denied");
+
+        let output = sandbox.rebooted(&["--label", "b", "--", "echo", "hi"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "registered: {stderr}");
+        assert!(stderr.contains("Permission denied"), "{stderr}");
+        assert_eq!(crontab(&sandbox), before);
+        assert_no_reboot(&sandbox);
+
+        let output = sandbox.rebooted(&["--internal-exec", "a", "--", "echo", "ran"]);
+        assert_success(&output);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "ran\n");
+        assert_eq!(crontab(&sandbox), before);
+    }
+}
+
+#[test]
+fn crontab_is_created_when_user_has_none() {
+    // cronie, Debian and FreeBSD use the first wording, busybox the second.
+    for message in [
+        "no crontab for me",
+        "crontab: can't open 'me': No such file or directory",
+    ] {
+        let sandbox = with_crontab("cron_none", "");
+        fail_crontab_list(&sandbox, "", message);
+        assert_success(&sandbox.rebooted(&["--dry-run", "--label", "a", "--", "echo", "hi"]));
+        assert!(crontab(&sandbox).ends_with(" # rebooted:a\n"), "{message}");
+    }
+}
+
 #[test]
 fn crontab_label_is_optional() {
     assert_cron_round_trip("cron_no_label", &[], &["x"]);

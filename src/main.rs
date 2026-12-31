@@ -46,13 +46,15 @@ fn run(cli: Cli) -> Result<()> {
     let Err(reboot_error) = reboot::reboot() else {
         return Ok(());
     };
-    let (rollback, outcome) = match earlier {
+    let (rollback, action, outcome) = match earlier {
         Some(earlier) => (
             registrar.restore(&spec.label, &earlier),
+            "restoring the earlier registration",
             "the earlier registration with the same label was restored",
         ),
         None => (
             registrar.unregister(&spec.label),
+            "removing the registration",
             "the registration was removed",
         ),
     };
@@ -62,8 +64,8 @@ fn run(cli: Cli) -> Result<()> {
              To reboot manually, register again with --dry-run first."
         ),
         Err(e) => eprintln!(
-            "The reboot failed, and removing the registration (label: {}) failed too: {e}\n\
-             The command may still run after the next reboot.",
+            "The reboot failed, and {action} (label: {}) failed too: {e}\n\
+             The registered command may still run after the next reboot.",
             spec.label
         ),
     }

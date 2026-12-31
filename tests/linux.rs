@@ -97,12 +97,28 @@ fn cron_command(entry: &str) -> String {
     command
 }
 
-/// Registers a command with `args`, runs the entry like cron, and checks what arrived.
-fn assert_cron_delivers(name: &str, args: &[&str]) {
-    let sandbox = with_crontab(name, "");
+/// Registers a command that prints the arguments it receives, for `assert_received`.
+fn register_show(sandbox: &Sandbox, args: &[&str]) {
     sandbox.fake("show", r#"for arg; do printf '<%s>\n' "$arg"; done"#);
     let register = [&["--dry-run", "--label", "a", "--", "show"], args].concat();
     assert_success(&sandbox.rebooted(&register));
+}
+
+fn assert_received(output: &Output, args: &[&str], registered: &str) {
+    let expected: String = args.iter().map(|arg| format!("<{arg}>\n")).collect();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected,
+        "registered: {registered}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_success(output);
+}
+
+/// Registers a command with `args`, runs the entry like cron, and checks what arrived.
+fn assert_cron_delivers(name: &str, args: &[&str]) {
+    let sandbox = with_crontab(name, "");
+    register_show(&sandbox, args);
 
     let entry = crontab(&sandbox);
     assert_eq!(entry.lines().count(), 1, "{entry:?}");
@@ -112,14 +128,7 @@ fn assert_cron_delivers(name: &str, args: &[&str]) {
         .output()
         .unwrap();
 
-    let expected: String = args.iter().map(|arg| format!("<{arg}>\n")).collect();
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        expected,
-        "entry: {entry}stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_success(&output);
+    assert_received(&output, args, &entry);
     assert_eq!(crontab(&sandbox), "");
 }
 
@@ -199,4 +208,173 @@ fn crontab_rejects_newline_and_leaves_crontab_untouched() {
         assert_ne!(output.stderr, accepted.stderr, "no error for {arg:?}");
         assert_eq!(crontab(&sandbox), before, "changed by {arg:?}");
     }
+}
+
+/// Splits an `ExecStart=` value into argv as systemd.syntax(7) and systemd.service(5)
+/// document, panicking on anything systemd would reject, warn about or expand.
+fn systemd_argv(value: &str) -> Vec<String> {
+    let mut argv = Vec::new();
+    let mut chars = value.chars().peekable();
+    loop {
+        while chars.next_if(char::is_ascii_whitespace).is_some() {}
+        if chars.peek().is_none() {
+            return argv;
+        }
+        let quote = chars.next_if(|c| matches!(c, '"' | '\''));
+        let mut word = Vec::new();
+        loop {
+            match chars.next() {
+                None if quote.is_some() => panic!("unterminated quote: {value}"),
+                None => break,
+                Some(c) if Some(c) == quote => {
+                    let next = chars.peek();
+                    assert!(
+                        next.map_or(true, char::is_ascii_whitespace),
+                        "text after closing quote: {value}"
+                    );
+                    break;
+                }
+                Some(c) if quote.is_none() && c.is_ascii_whitespace() => break,
+                Some('"' | '\'') if quote.is_none() => panic!("quote inside word: {value}"),
+                Some('\\') => word.extend(unescape(&mut chars)),
+                Some(c) => word.extend(c.to_string().bytes()),
+            }
+        }
+        assert!(
+            quote.is_some() || word != b";",
+            "command separator: {value}"
+        );
+        argv.push(expand(&String::from_utf8(word).unwrap()));
+    }
+}
+
+/// Decodes the escape whose backslash was just consumed.
+fn unescape(chars: &mut impl Iterator<Item = char>) -> Vec<u8> {
+    let kind = chars.next().expect("backslash at end of line");
+    let mut number = |digits: String, len: usize, radix| {
+        let digits: String = digits
+            .chars()
+            .chain(chars.take(len - digits.len()))
+            .collect();
+        // from_str_radix alone would accept a leading `+`.
+        assert!(
+            digits.len() == len && digits.chars().all(|c| c.is_digit(radix)),
+            "invalid escape digits {digits:?}"
+        );
+        let code = u32::from_str_radix(&digits, radix).unwrap();
+        assert_ne!(code, 0, "NUL escape");
+        code
+    };
+    let byte = match kind {
+        'a' => 7,
+        'b' => 8,
+        'f' => 12,
+        'n' => b'\n',
+        'r' => b'\r',
+        't' => b'\t',
+        'v' => 11,
+        's' => b' ',
+        '\\' | '"' | '\'' => kind as u8,
+        'x' => number(String::new(), 2, 16) as u8,
+        '0'..='7' => u8::try_from(number(kind.into(), 3, 8)).unwrap(),
+        'u' | 'U' => {
+            let code = number(String::new(), if kind == 'u' { 4 } else { 8 }, 16);
+            return char::from_u32(code).unwrap().to_string().into_bytes();
+        }
+        _ => panic!("unknown escape \\{kind}"),
+    };
+    vec![byte]
+}
+
+/// Specifiers and variables are expanded after unquoting, so quoting cannot protect them.
+fn expand(word: &str) -> String {
+    let mut chars = word.chars();
+    let mut expanded = String::new();
+    while let Some(c) = chars.next() {
+        if matches!(c, '%' | '$') {
+            assert_eq!(chars.next(), Some(c), "systemd would expand {word:?}");
+        }
+        expanded.push(c);
+    }
+    expanded
+}
+
+/// Registers a command with `args`, runs the unit like systemd, and checks what arrived.
+fn assert_systemd_delivers(name: &str, args: &[&str]) {
+    let sandbox = Sandbox::new(name);
+    sandbox.fake("systemctl", "exit 0");
+    register_show(&sandbox, args);
+
+    let unit_path = sandbox.path("config/systemd/user/rebooted-a.service");
+    let unit = fs::read_to_string(&unit_path).unwrap();
+    let exec_start: Vec<_> = unit
+        .lines()
+        .filter_map(|line| line.strip_prefix("ExecStart="))
+        .collect();
+    assert_eq!(exec_start.len(), 1, "{unit}");
+
+    let argv = systemd_argv(exec_start[0]);
+    assert!(argv[0].starts_with('/'), "not an absolute path: {argv:?}");
+    let output = sandbox.command(&argv[0]).args(&argv[1..]).output().unwrap();
+    assert_received(&output, args, exec_start[0]);
+    assert!(!unit_path.exists());
+}
+
+#[test]
+fn systemd_decoder_follows_documented_syntax() {
+    assert_eq!(
+        systemd_argv(r#"/bin/x "a\n\t\\\"'b" '' 'c\'"' d\x41\101\u00e9\s "%%h $$HOME""#),
+        ["/bin/x", "a\n\t\\\"'b", "", "c'\"", "dAAé ", "%h $HOME"]
+    );
+    let invalid = [
+        r"\q", r"\x+1", r"\x4", "\\", "'a", "'a'b", "a'b'", "%h", "$A", ";",
+    ];
+    for value in invalid {
+        assert!(
+            std::panic::catch_unwind(|| systemd_argv(value)).is_err(),
+            "accepted {value}"
+        );
+    }
+}
+
+#[test]
+fn systemd_delivers_percent() {
+    assert_systemd_delivers("sd_percent", &["%", "100%", "+%Y-%m-%d", "%h", "%%", r"\%"]);
+}
+
+#[test]
+fn systemd_delivers_dollar() {
+    assert_systemd_delivers(
+        "sd_dollar",
+        &["$HOME", "${VAR}", "a $HOME b", "$(echo x)", "$$", "$"],
+    );
+}
+
+#[test]
+fn systemd_delivers_quotes_and_spaces() {
+    assert_systemd_delivers(
+        "sd_quotes",
+        &["it's", r#"say "hi""#, r#"'"'"#, " two  spaces ", ""],
+    );
+}
+
+#[test]
+fn systemd_delivers_backslashes() {
+    assert_systemd_delivers(
+        "sd_backslash",
+        &[r"back\slash", r"\n", r"\x41", r"\\", r#"\""#, r"\'", "\\"],
+    );
+}
+
+#[test]
+fn systemd_delivers_newline_and_tab() {
+    assert_systemd_delivers(
+        "sd_newline",
+        &["one\ntwo", "trailing\n", "\n", "a\tb", "\t"],
+    );
+}
+
+#[test]
+fn systemd_delivers_other_special_characters() {
+    assert_systemd_delivers("sd_special", &[";", "#", "a;b", ">x", "*", "-", "@", "é"]);
 }

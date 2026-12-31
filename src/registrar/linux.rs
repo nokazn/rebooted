@@ -131,8 +131,13 @@ impl CrontabRegistrar {
 impl Registrar for CrontabRegistrar {
     fn register(&self, spec: &ServiceSpec) -> Result<()> {
         let program = spec.program.display().to_string();
-        let args: Vec<String> = spec.args.iter().map(|a| shell_quote(a)).collect();
-        let cmd = format!("{} {}", shell_quote(&program), args.join(" "));
+        let args: Vec<String> = spec.args.iter().map(|a| cron_quote(a)).collect();
+        let cmd = format!("{} {}", cron_quote(&program), args.join(" "));
+        if cmd.contains('\n') {
+            return Err(Error::RegistrationFailed(
+                "a crontab entry cannot contain a newline".to_string(),
+            ));
+        }
         let marker = Self::entry_marker(&spec.label);
         let entry = format!("@reboot {cmd} {marker}\n");
 
@@ -203,4 +208,12 @@ fn shell_quote(s: &str) -> String {
     } else {
         format!("'{}'", s.replace('\'', r"'\''"))
     }
+}
+
+/// Quotes for `/bin/sh`, after cron has turned `\%` into `%`.
+fn cron_quote(s: &str) -> String {
+    // `\%` alone is not enough: cron pairs a backslash with the next character, so a
+    // backslash in `s` right before it would leave the `%` unescaped. The closing quote
+    // keeps them apart.
+    format!("'{}'", s.replace('\'', r"'\''").replace('%', r"'\%'"))
 }

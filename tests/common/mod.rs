@@ -89,3 +89,17 @@ impl Sandbox {
             .unwrap()
     }
 }
+
+pub fn assert_success(output: &Output) {
+    assert!(output.status.success(), "{output:?}");
+}
+
+pub fn assert_rollback_reported(output: &Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "reported success: {stderr}");
+    let message = stderr.to_lowercase();
+    assert!(
+        message.contains("registration") && message.contains("removed"),
+        "rollback not reported: {stderr}"
+    );
+}

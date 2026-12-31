@@ -122,13 +122,24 @@ impl CrontabRegistrar {
 
     // Bytes, not String: user lines may not be UTF-8 and must be written back unchanged.
     fn current_crontab() -> Result<Vec<u8>> {
-        let output = Command::new("crontab").arg("-l").output()?;
-        // crontab -l exits with 1 when the crontab is empty; treat that as empty
-        if output.status.success() || output.stdout.is_empty() {
-            Ok(output.stdout)
-        } else {
-            Ok(Vec::new())
+        let output = Command::new("crontab")
+            .arg("-l")
+            .env("LC_ALL", "C")
+            .output()?;
+        if output.status.success() {
+            return Ok(output.stdout);
         }
+        // The exit code is the same for a missing crontab and for a failed read, and taking
+        // a failed read as empty would make the next write erase the user's crontab.
+        // Most crons say "no crontab for <user>"; busybox reports the missing file.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if ["no crontab for", "No such file or directory"]
+            .iter()
+            .any(|message| stderr.contains(message))
+        {
+            return Ok(Vec::new());
+        }
+        Err(std::io::Error::other(format!("failed to read crontab: {}", stderr.trim())).into())
     }
 
     fn write_crontab(content: &[u8]) -> Result<()> {

@@ -94,27 +94,30 @@ impl CrontabRegistrar {
         format!("# rebooted:{label}")
     }
 
-    fn current_crontab() -> Result<String> {
+    fn is_entry(line: &[u8], label: &str) -> bool {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let trailer = format!(" {}", Self::entry_marker(label));
+        line.starts_with(b"@reboot ") && line.ends_with(trailer.as_bytes())
+    }
+
+    // Bytes, not String: user lines may not be UTF-8 and must be written back unchanged.
+    fn current_crontab() -> Result<Vec<u8>> {
         let output = Command::new("crontab").arg("-l").output()?;
         // crontab -l exits with 1 when the crontab is empty; treat that as empty
         if output.status.success() || output.stdout.is_empty() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+            Ok(output.stdout)
         } else {
-            Ok(String::new())
+            Ok(Vec::new())
         }
     }
 
-    fn write_crontab(content: &str) -> Result<()> {
+    fn write_crontab(content: &[u8]) -> Result<()> {
         use std::io::Write;
         let mut child = Command::new("crontab")
             .arg("-")
             .stdin(std::process::Stdio::piped())
             .spawn()?;
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(content.as_bytes())?;
+        child.stdin.as_mut().unwrap().write_all(content)?;
         let status = child.wait()?;
         if !status.success() {
             return Err(Error::RegistrationFailed(
@@ -134,7 +137,7 @@ impl Registrar for CrontabRegistrar {
         let entry = format!("@reboot {cmd} {marker}\n");
 
         let mut crontab = Self::current_crontab()?;
-        crontab.push_str(&entry);
+        crontab.extend_from_slice(entry.as_bytes());
         Self::write_crontab(&crontab)?;
 
         eprintln!("Added @reboot crontab entry (label: {})", spec.label);
@@ -142,12 +145,12 @@ impl Registrar for CrontabRegistrar {
     }
 
     fn unregister(&self, label: &str) -> Result<()> {
-        let marker = Self::entry_marker(label);
         let crontab = Self::current_crontab()?;
-        let filtered: String = crontab
-            .lines()
-            .filter(|l| !l.contains(&marker))
-            .map(|l| format!("{l}\n"))
+        let filtered: Vec<u8> = crontab
+            .split_inclusive(|&b| b == b'\n')
+            .filter(|line| !Self::is_entry(line, label))
+            .flatten()
+            .copied()
             .collect();
         Self::write_crontab(&filtered)?;
         Ok(())

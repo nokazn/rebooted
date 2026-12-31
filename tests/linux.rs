@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::Sandbox;
+use common::{assert_rollback_reported, assert_success, Sandbox};
 use std::fs;
 use std::process::Output;
 
@@ -23,10 +23,6 @@ esac"#,
 
 fn crontab(sandbox: &Sandbox) -> String {
     fs::read_to_string(sandbox.path("crontab")).unwrap()
-}
-
-fn assert_success(output: &Output) {
-    assert!(output.status.success(), "{output:?}");
 }
 
 /// Runs label `a` as its registered entry would, and checks what is left in the crontab.
@@ -229,7 +225,7 @@ fn systemd_argv(value: &str) -> Vec<String> {
                 Some(c) if Some(c) == quote => {
                     let next = chars.peek();
                     assert!(
-                        next.map_or(true, char::is_ascii_whitespace),
+                        next.is_none_or(char::is_ascii_whitespace),
                         "text after closing quote: {value}"
                     );
                     break;
@@ -453,8 +449,7 @@ fn assert_falls_back(name: &str, backend: Backend) {
 
 fn assert_rolls_back(name: &str, backend: Backend, shutdown: Option<i32>) {
     let (sandbox, output) = reboot(name, backend, 1, shutdown);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "reported success: {stderr}");
+    assert_rollback_reported(&output);
     if shutdown.is_some() {
         assert!(sandbox.called("shutdown -r now"), "{}", sandbox.calls());
     }
@@ -463,11 +458,6 @@ fn assert_rolls_back(name: &str, backend: Backend, shutdown: Option<i32>) {
     for path in [UNIT, ENABLED] {
         assert!(sandbox.path(path).symlink_metadata().is_err(), "{path}");
     }
-    let message = stderr.to_lowercase();
-    assert!(
-        message.contains("registration") && message.contains("removed"),
-        "rollback not reported: {stderr}"
-    );
 }
 
 #[test]

@@ -14,7 +14,7 @@ pub enum Error {
     #[error("Failed to unregister service: {0}")]
     UnregistrationFailed(String),
 
-    #[error("Reboot failed: {0}\nRun 'sudo shutdown -r now' to reboot manually")]
+    #[error("Reboot failed: {0}")]
     RebootFailed(String),
 
     #[error("IO error: {0}")]

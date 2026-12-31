@@ -40,20 +40,16 @@ fn reboot_macos() -> Result<()> {
 #[cfg(target_os = "linux")]
 fn reboot_linux() -> Result<()> {
     let status = Command::new("systemctl").arg("reboot").status();
-
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        _ => {
-            Command::new("shutdown")
-                .args(["-r", "now"])
-                .spawn()
-                .map_err(|e| {
-                    Error::RebootFailed(format!(
-                        "both systemctl reboot and shutdown failed: {e}\n\
-                         Run 'sudo shutdown -r now' to reboot manually"
-                    ))
-                })?;
-            Ok(())
-        }
+    if status.is_ok_and(|s| s.success()) {
+        return Ok(());
     }
+
+    let reason = match Command::new("shutdown").args(["-r", "now"]).status() {
+        Ok(s) if s.success() => return Ok(()),
+        Ok(s) => s.to_string(),
+        Err(e) => e.to_string(),
+    };
+    Err(Error::RebootFailed(format!(
+        "both systemctl reboot and shutdown failed ({reason})"
+    )))
 }

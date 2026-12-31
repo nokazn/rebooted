@@ -126,9 +126,7 @@ impl CrontabRegistrar {
         child.stdin.as_mut().unwrap().write_all(content)?;
         let status = child.wait()?;
         if !status.success() {
-            return Err(Error::RegistrationFailed(
-                "failed to write crontab".to_string(),
-            ));
+            return Err(std::io::Error::other("failed to write crontab").into());
         }
         Ok(())
     }

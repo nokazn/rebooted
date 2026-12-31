@@ -31,7 +31,7 @@ fn run(cli: Cli) -> Result<()> {
 
     let label = cli.label.unwrap_or_else(|| generate_label(&cli.command));
     let program = resolve_self()?;
-    let spec = build_spec(label.clone(), program, &cli.command);
+    let spec = build_spec(label, program, &cli.command);
     let registrar = new_registrar();
 
     registrar.register(&spec)?;
@@ -43,7 +43,21 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     eprintln!("Rebooting...");
-    reboot::reboot()
+    let Err(reboot_error) = reboot::reboot() else {
+        return Ok(());
+    };
+    match registrar.unregister(&spec.label) {
+        Ok(()) => eprintln!(
+            "The reboot failed, so the registration was removed. \
+             To reboot manually, register again with --dry-run first."
+        ),
+        Err(e) => eprintln!(
+            "The reboot failed, and removing the registration (label: {}) failed too: {e}\n\
+             The command may still run after the next reboot.",
+            spec.label
+        ),
+    }
+    Err(reboot_error)
 }
 
 fn exec_and_cleanup(label: &str, command: &[String]) -> Result<()> {

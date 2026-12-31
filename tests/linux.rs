@@ -2,18 +2,23 @@
 
 mod common;
 
-use common::{assert_rollback_reported, assert_success, Sandbox};
+use common::{
+    assert_no_reboot, assert_received, assert_rollback_failure_reported, assert_rollback_reported,
+    assert_success, register_show, Sandbox,
+};
 use std::fs;
 use std::process::Output;
 
 /// A sandbox whose systemd user session is unavailable and whose crontab holds `initial`.
+/// The crontab cannot be written once a file named `locked` exists.
 fn with_crontab(name: &str, initial: &str) -> Sandbox {
     let sandbox = Sandbox::new(name);
     sandbox.fake(
         "crontab",
         r#"case "$1" in
 -l) cat "$SANDBOX/crontab" ;;
--) cat >"$SANDBOX/crontab" ;;
+-) [ -e "$SANDBOX/locked" ] && cat >/dev/null && exit 1
+   cat >"$SANDBOX/crontab" ;;
 *) exit 2 ;;
 esac"#,
     );
@@ -93,28 +98,14 @@ fn cron_command(entry: &str) -> String {
     command
 }
 
-/// Registers a command that prints the arguments it receives, for `assert_received`.
-fn register_show(sandbox: &Sandbox, args: &[&str]) {
-    sandbox.fake("show", r#"for arg; do printf '<%s>\n' "$arg"; done"#);
-    let register = [&["--dry-run", "--label", "a", "--", "show"], args].concat();
-    assert_success(&sandbox.rebooted(&register));
-}
-
-fn assert_received(output: &Output, args: &[&str], registered: &str) {
-    let expected: String = args.iter().map(|arg| format!("<{arg}>\n")).collect();
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        expected,
-        "registered: {registered}\nstderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_success(output);
+fn assert_cron_delivers(name: &str, args: &[&str]) {
+    assert_cron_round_trip(name, &["--label", "a"], args);
 }
 
 /// Registers a command with `args`, runs the entry like cron, and checks what arrived.
-fn assert_cron_delivers(name: &str, args: &[&str]) {
+fn assert_cron_round_trip(name: &str, options: &[&str], args: &[&str]) {
     let sandbox = with_crontab(name, "");
-    register_show(&sandbox, args);
+    register_show(&sandbox, options, args);
 
     let entry = crontab(&sandbox);
     assert_eq!(entry.lines().count(), 1, "{entry:?}");
@@ -126,6 +117,11 @@ fn assert_cron_delivers(name: &str, args: &[&str]) {
 
     assert_received(&output, args, &entry);
     assert_eq!(crontab(&sandbox), "");
+}
+
+#[test]
+fn crontab_label_is_optional() {
+    assert_cron_round_trip("cron_no_label", &[], &["x"]);
 }
 
 #[test]
@@ -182,27 +178,26 @@ fn crontab_rejects_newline_and_leaves_crontab_untouched() {
     // Label `a` is already registered, so replacing it before failing would show.
     let before = format!("@daily /usr/bin/clean\n{ENTRY_A}");
     let sandbox = with_crontab("cron_newline", &before);
-    let register = |sandbox: &Sandbox, arg| {
-        sandbox.rebooted(&[
-            "--dry-run",
-            "--label",
-            "a",
-            "--",
-            "echo",
-            "first",
-            arg,
-            "last",
-        ])
+    let register = |sandbox: &Sandbox, options: &[&str], arg| {
+        let command = ["--label", "a", "--", "echo", "first", arg, "last"];
+        sandbox.rebooted(&[options, &command].concat())
     };
     // Choosing the crontab backend prints a notice, so any stderr is not yet an error.
-    let accepted = register(&with_crontab("cron_no_newline", &before), "fine");
+    let accepted = register(
+        &with_crontab("cron_no_newline", &before),
+        &["--dry-run"],
+        "fine",
+    );
     assert_success(&accepted);
 
     for arg in ["one\ntwo", "trailing\n", "\n"] {
-        let output = register(&sandbox, arg);
-        assert!(!output.status.success(), "accepted {arg:?}");
-        assert_ne!(output.stderr, accepted.stderr, "no error for {arg:?}");
-        assert_eq!(crontab(&sandbox), before, "changed by {arg:?}");
+        for options in [&["--dry-run"][..], &[]] {
+            let output = register(&sandbox, options, arg);
+            assert!(!output.status.success(), "accepted {arg:?}");
+            assert_ne!(output.stderr, accepted.stderr, "no error for {arg:?}");
+            assert_eq!(crontab(&sandbox), before, "changed by {arg:?}");
+            assert_no_reboot(&sandbox);
+        }
     }
 }
 
@@ -299,7 +294,7 @@ fn expand(word: &str) -> String {
 fn assert_systemd_delivers(name: &str, args: &[&str]) {
     let sandbox = Sandbox::new(name);
     sandbox.fake("systemctl", "exit 0");
-    register_show(&sandbox, args);
+    register_show(&sandbox, &["--label", "a"], args);
 
     let unit_path = sandbox.path("config/systemd/user/rebooted-a.service");
     let unit = fs::read_to_string(&unit_path).unwrap();
@@ -385,14 +380,8 @@ const USER_CRONTAB: &str = "@daily /usr/bin/clean\n";
 const UNIT: &str = "config/systemd/user/rebooted-a.service";
 const ENABLED: &str = "config/systemd/user/default.target.wants/rebooted-a.service";
 
-/// Registers label `a` and reboots, with `systemctl reboot` and `shutdown` exiting as
-/// given; a `shutdown` of None cannot be started.
-fn reboot(
-    name: &str,
-    backend: Backend,
-    systemctl: i32,
-    shutdown: Option<i32>,
-) -> (Sandbox, Output) {
+/// A sandbox using `backend`, with `systemctl reboot` exiting with `reboot`.
+fn with_backend(name: &str, backend: Backend, reboot: i32) -> Sandbox {
     let sandbox = with_crontab(name, USER_CRONTAB);
     // enable and disable manage the symlink, so a unit deleted without disabling shows.
     let user_session = match backend {
@@ -408,10 +397,22 @@ esac"#
     };
     sandbox.fake(
         "systemctl",
-        &format!("[ \"$1\" = reboot ] && exit {systemctl}\n{user_session}"),
+        &format!("[ \"$1\" = reboot ] && exit {reboot}\n{user_session}"),
     );
+    sandbox
+}
+
+/// Registers label `a` and reboots, with `systemctl reboot` exiting as given and
+/// `shutdown` running the given script; a `shutdown` of None cannot be started.
+fn reboot(
+    name: &str,
+    backend: Backend,
+    systemctl: i32,
+    shutdown: Option<&str>,
+) -> (Sandbox, Output) {
+    let sandbox = with_backend(name, backend, systemctl);
     match shutdown {
-        Some(code) => sandbox.fake("shutdown", &format!("exit {code}")),
+        Some(script) => sandbox.fake("shutdown", script),
         None => sandbox.remove_fake("shutdown"),
     }
     let output = sandbox.rebooted(&["--label", "a", "--", "echo", "hi"]);
@@ -434,20 +435,20 @@ fn assert_registered(sandbox: &Sandbox, backend: Backend) {
 }
 
 fn assert_reboots(name: &str, backend: Backend) {
-    let (sandbox, output) = reboot(name, backend, 0, Some(0));
+    let (sandbox, output) = reboot(name, backend, 0, Some("exit 0"));
     assert_success(&output);
     assert!(!sandbox.calls().contains("shutdown"), "{}", sandbox.calls());
     assert_registered(&sandbox, backend);
 }
 
 fn assert_falls_back(name: &str, backend: Backend) {
-    let (sandbox, output) = reboot(name, backend, 1, Some(0));
+    let (sandbox, output) = reboot(name, backend, 1, Some("exit 0"));
     assert_success(&output);
     assert!(sandbox.called("shutdown -r now"), "{}", sandbox.calls());
     assert_registered(&sandbox, backend);
 }
 
-fn assert_rolls_back(name: &str, backend: Backend, shutdown: Option<i32>) {
+fn assert_rolls_back(name: &str, backend: Backend, shutdown: Option<&str>) {
     let (sandbox, output) = reboot(name, backend, 1, shutdown);
     assert_rollback_reported(&output);
     if shutdown.is_some() {
@@ -482,12 +483,12 @@ fn crontab_fallback_success_keeps_registration() {
 
 #[test]
 fn systemd_failed_fallback_rolls_back() {
-    assert_rolls_back("sd_fallback_fails", Backend::Systemd, Some(1));
+    assert_rolls_back("sd_fallback_fails", Backend::Systemd, Some("exit 1"));
 }
 
 #[test]
 fn crontab_failed_fallback_rolls_back() {
-    assert_rolls_back("cron_fallback_fails", Backend::Crontab, Some(1));
+    assert_rolls_back("cron_fallback_fails", Backend::Crontab, Some("exit 1"));
 }
 
 #[test]
@@ -498,4 +499,61 @@ fn systemd_missing_fallback_rolls_back() {
 #[test]
 fn crontab_missing_fallback_rolls_back() {
     assert_rolls_back("cron_fallback_missing", Backend::Crontab, None);
+}
+
+#[test]
+fn systemd_failed_rollback_is_reported() {
+    // A directory in the unit's place cannot be deleted as a file, even by root.
+    let shutdown = format!(r#"rm "$SANDBOX/{UNIT}" && mkdir "$SANDBOX/{UNIT}"; exit 1"#);
+    let (_, output) = reboot("sd_stuck", Backend::Systemd, 1, Some(&shutdown));
+    assert_rollback_failure_reported(&output);
+}
+
+#[test]
+fn crontab_failed_rollback_is_reported() {
+    let shutdown = r#": >"$SANDBOX/locked"; exit 1"#;
+    let (sandbox, output) = reboot("cron_stuck", Backend::Crontab, 1, Some(shutdown));
+    assert_rollback_failure_reported(&output);
+    assert_registered(&sandbox, Backend::Crontab);
+}
+
+#[test]
+fn missing_systemctl_falls_back_to_shutdown() {
+    let sandbox = with_crontab("cron_no_systemctl", USER_CRONTAB);
+    sandbox.remove_fake("systemctl");
+    sandbox.fake("shutdown", "exit 0");
+    assert_success(&sandbox.rebooted(&["--label", "a", "--", "echo", "hi"]));
+    assert!(sandbox.called("shutdown -r now"), "{}", sandbox.calls());
+    assert_registered(&sandbox, Backend::Crontab);
+}
+
+/// The registration must be gone when the command starts, even if the command then fails.
+fn assert_unregisters_before_running(name: &str, backend: Backend) {
+    let sandbox = with_backend(name, backend, 1);
+    sandbox.fake(
+        "probe",
+        &format!(
+            r#"cat "$SANDBOX/crontab"
+for path in "{UNIT}" "{ENABLED}"; do
+    if [ -e "$SANDBOX/$path" ] || [ -L "$SANDBOX/$path" ]; then echo "$path"; fi
+done
+exit 7"#
+        ),
+    );
+    assert_success(&sandbox.rebooted(&["--dry-run", "--label", "a", "--", "probe"]));
+    assert_registered(&sandbox, backend);
+
+    let output = sandbox.rebooted(&["--internal-exec", "a", "--", "probe"]);
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), USER_CRONTAB);
+}
+
+#[test]
+fn systemd_unregisters_before_running_and_passes_on_exit_code() {
+    assert_unregisters_before_running("sd_order", Backend::Systemd);
+}
+
+#[test]
+fn crontab_unregisters_before_running_and_passes_on_exit_code() {
+    assert_unregisters_before_running("cron_order", Backend::Crontab);
 }

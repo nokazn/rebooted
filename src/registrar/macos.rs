@@ -1,9 +1,8 @@
 use std::path::PathBuf;
-use std::process::Command;
 
 use crate::error::{Error, Result};
 
-use super::{Registrar, ServiceSpec};
+use super::{read_if_exists, Registrar, ServiceSpec};
 
 pub struct LaunchAgentRegistrar;
 
@@ -58,26 +57,28 @@ impl LaunchAgentRegistrar {
 }
 
 impl Registrar for LaunchAgentRegistrar {
-    fn register(&self, spec: &ServiceSpec) -> Result<()> {
+    fn register(&self, spec: &ServiceSpec) -> Result<Option<Vec<u8>>> {
         let dir = Self::launch_agents_dir()?;
         std::fs::create_dir_all(&dir)?;
 
         let plist_path = Self::plist_path(&spec.label)?;
         let content = Self::render_plist(spec);
+        let earlier = read_if_exists(&plist_path)?;
         std::fs::write(&plist_path, content)?;
 
         eprintln!("Registered LaunchAgent: {}", plist_path.display());
-        Ok(())
+        Ok(earlier)
+    }
+
+    fn restore(&self, label: &str, earlier: &[u8]) -> Result<()> {
+        Ok(std::fs::write(Self::plist_path(label)?, earlier)?)
     }
 
     fn unregister(&self, label: &str) -> Result<()> {
         let plist_path = Self::plist_path(label)?;
 
-        // may not be loaded yet; ignore the error
-        let _ = Command::new("launchctl")
-            .args(["unload", &plist_path.to_string_lossy()])
-            .status();
-
+        // No `launchctl unload`: it would kill this process, which is the job itself.
+        // The job has only RunAtLoad, so without the plist it never starts again.
         if plist_path.exists() {
             std::fs::remove_file(&plist_path).map_err(|e| {
                 Error::UnregistrationFailed(format!(

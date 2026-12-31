@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 
@@ -11,8 +12,19 @@ pub struct ServiceSpec {
 }
 
 pub trait Registrar {
-    fn register(&self, spec: &ServiceSpec) -> Result<()>;
+    /// Returns the earlier registration with the same label, for `restore`.
+    fn register(&self, spec: &ServiceSpec) -> Result<Option<Vec<u8>>>;
     fn unregister(&self, label: &str) -> Result<()>;
+    /// Puts back what `register` returned in place of the current registration.
+    fn restore(&self, label: &str, earlier: &[u8]) -> Result<()>;
+}
+
+fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(target_os = "linux")]

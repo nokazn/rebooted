@@ -31,10 +31,10 @@ fn run(cli: Cli) -> Result<()> {
 
     let label = cli.label.unwrap_or_else(|| generate_label(&cli.command));
     let program = resolve_self()?;
-    let spec = build_spec(label.clone(), program, &cli.command);
+    let spec = build_spec(label, program, &cli.command);
     let registrar = new_registrar();
 
-    registrar.register(&spec)?;
+    let earlier = registrar.register(&spec)?;
     eprintln!("Registered command to run after reboot: {:?}", cli.command);
 
     if cli.dry_run {
@@ -43,7 +43,33 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     eprintln!("Rebooting...");
-    reboot::reboot()
+    let Err(reboot_error) = reboot::reboot() else {
+        return Ok(());
+    };
+    let (rollback, action, outcome) = match earlier {
+        Some(earlier) => (
+            registrar.restore(&spec.label, &earlier),
+            "restoring the earlier registration",
+            "the earlier registration with the same label was restored",
+        ),
+        None => (
+            registrar.unregister(&spec.label),
+            "removing the registration",
+            "the registration was removed",
+        ),
+    };
+    match rollback {
+        Ok(()) => eprintln!(
+            "The reboot failed, so {outcome}. \
+             To reboot manually, register again with --dry-run first."
+        ),
+        Err(e) => eprintln!(
+            "The reboot failed, and {action} (label: {}) failed too: {e}\n\
+             The registered command may still run after the next reboot.",
+            spec.label
+        ),
+    }
+    Err(reboot_error)
 }
 
 fn exec_and_cleanup(label: &str, command: &[String]) -> Result<()> {

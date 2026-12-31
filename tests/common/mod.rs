@@ -104,6 +104,15 @@ pub fn assert_rollback_reported(output: &Output) {
     );
 }
 
+pub fn assert_restore_reported(output: &Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "reported success: {stderr}");
+    assert!(
+        stderr.contains("earlier registration") && stderr.contains("restored"),
+        "restore not reported: {stderr}"
+    );
+}
+
 pub fn assert_no_reboot(sandbox: &Sandbox) {
     let calls = sandbox.calls();
     for reboot in ["systemctl reboot", "osascript", "shutdown"] {

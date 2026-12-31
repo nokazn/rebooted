@@ -3,8 +3,8 @@
 mod common;
 
 use common::{
-    assert_no_reboot, assert_received, assert_rollback_failure_reported, assert_rollback_reported,
-    assert_success, register_show, Sandbox,
+    assert_no_reboot, assert_received, assert_restore_reported, assert_rollback_failure_reported,
+    assert_rollback_reported, assert_success, register_show, Sandbox,
 };
 use std::fs;
 use std::process::Output;
@@ -81,8 +81,9 @@ fn crontab_unregister_keeps_other_entry_with_marker_in_its_arguments() {
 
 /// What cron hands to `/bin/sh -c`, following vixie-cron and cronie: a backslash
 /// pairs with the next character, so the `%` in `\\%` is unescaped, and the first
-/// unescaped `%` ends the command (the rest becomes its stdin).
-fn cron_command(entry: &str) -> String {
+/// unescaped `%` ends the command (the rest becomes its stdin). Some crons (FreeBSD)
+/// also turn `\\` into `\`.
+fn cron_command(entry: &str, collapses_backslashes: bool) -> String {
     let mut command = String::new();
     let mut chars = entry.strip_prefix("@reboot ").unwrap().chars();
     while let Some(c) = chars.next() {
@@ -90,6 +91,7 @@ fn cron_command(entry: &str) -> String {
             '%' => break,
             '\\' => match chars.next() {
                 Some('%') => command.push('%'),
+                Some('\\') if collapses_backslashes => command.push('\\'),
                 next => command.extend([c].into_iter().chain(next)),
             },
             _ => command.push(c),
@@ -104,19 +106,22 @@ fn assert_cron_delivers(name: &str, args: &[&str]) {
 
 /// Registers a command with `args`, runs the entry like cron, and checks what arrived.
 fn assert_cron_round_trip(name: &str, options: &[&str], args: &[&str]) {
-    let sandbox = with_crontab(name, "");
-    register_show(&sandbox, options, args);
+    for collapses_backslashes in [false, true] {
+        let sandbox = with_crontab(name, "");
+        register_show(&sandbox, options, args);
 
-    let entry = crontab(&sandbox);
-    assert_eq!(entry.lines().count(), 1, "{entry:?}");
-    let output = sandbox
-        .command("/bin/sh")
-        .args(["-c", &cron_command(entry.trim_end_matches('\n'))])
-        .output()
-        .unwrap();
+        let entry = crontab(&sandbox);
+        assert_eq!(entry.lines().count(), 1, "{entry:?}");
+        let command = cron_command(entry.trim_end_matches('\n'), collapses_backslashes);
+        let output = sandbox
+            .command("/bin/sh")
+            .args(["-c", &command])
+            .output()
+            .unwrap();
 
-    assert_received(&output, args, &entry);
-    assert_eq!(crontab(&sandbox), "");
+        assert_received(&output, args, &entry);
+        assert_eq!(crontab(&sandbox), "");
+    }
 }
 
 #[test]
@@ -499,6 +504,33 @@ fn systemd_missing_fallback_rolls_back() {
 #[test]
 fn crontab_missing_fallback_rolls_back() {
     assert_rolls_back("cron_fallback_missing", Backend::Crontab, None);
+}
+
+fn assert_restores_earlier(name: &str, backend: Backend) {
+    let sandbox = with_backend(name, backend, 1);
+    assert_success(&sandbox.rebooted(&["--dry-run", "--label", "a", "--", "echo", "earlier"]));
+    let registered = || {
+        (
+            crontab(&sandbox),
+            fs::read_to_string(sandbox.path(UNIT)).ok(),
+        )
+    };
+    let earlier = registered();
+
+    let output = sandbox.rebooted(&["--label", "a", "--", "echo", "later"]);
+    assert_restore_reported(&output);
+    assert_eq!(registered(), earlier);
+    assert_registered(&sandbox, backend);
+}
+
+#[test]
+fn systemd_failed_reboot_restores_earlier_registration() {
+    assert_restores_earlier("sd_restore", Backend::Systemd);
+}
+
+#[test]
+fn crontab_failed_reboot_restores_earlier_registration() {
+    assert_restores_earlier("cron_restore", Backend::Crontab);
 }
 
 #[test]

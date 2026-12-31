@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::process::Command;
 
 use crate::error::{Error, Result};
 
@@ -73,11 +72,8 @@ impl Registrar for LaunchAgentRegistrar {
     fn unregister(&self, label: &str) -> Result<()> {
         let plist_path = Self::plist_path(label)?;
 
-        // may not be loaded yet; ignore the error
-        let _ = Command::new("launchctl")
-            .args(["unload", &plist_path.to_string_lossy()])
-            .status();
-
+        // No `launchctl unload`: it would kill this process, which is the job itself.
+        // The job has only RunAtLoad, so without the plist it never starts again.
         if plist_path.exists() {
             std::fs::remove_file(&plist_path).map_err(|e| {
                 Error::UnregistrationFailed(format!(

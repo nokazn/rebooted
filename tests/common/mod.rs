@@ -43,9 +43,10 @@ impl Sandbox {
         assert!(status.success(), "cannot install fake {program}");
     }
 
-    pub fn rebooted(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_rebooted"))
-            .args(args)
+    /// A command that sees only the sandbox's environment.
+    pub fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
             .env_clear()
             .env(
                 "PATH",
@@ -55,7 +56,13 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("SANDBOX", &self.root)
             .current_dir(&self.root)
-            .stdin(Stdio::null())
+            .stdin(Stdio::null());
+        command
+    }
+
+    pub fn rebooted(&self, args: &[&str]) -> Output {
+        self.command(env!("CARGO_BIN_EXE_rebooted"))
+            .args(args)
             .output()
             .unwrap()
     }

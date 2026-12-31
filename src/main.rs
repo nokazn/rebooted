@@ -34,7 +34,7 @@ fn run(cli: Cli) -> Result<()> {
     let spec = build_spec(label, program, &cli.command);
     let registrar = new_registrar();
 
-    registrar.register(&spec)?;
+    let earlier = registrar.register(&spec)?;
     eprintln!("Registered command to run after reboot: {:?}", cli.command);
 
     if cli.dry_run {
@@ -46,9 +46,19 @@ fn run(cli: Cli) -> Result<()> {
     let Err(reboot_error) = reboot::reboot() else {
         return Ok(());
     };
-    match registrar.unregister(&spec.label) {
+    let (rollback, outcome) = match earlier {
+        Some(earlier) => (
+            registrar.restore(&spec.label, &earlier),
+            "the earlier registration with the same label was restored",
+        ),
+        None => (
+            registrar.unregister(&spec.label),
+            "the registration was removed",
+        ),
+    };
+    match rollback {
         Ok(()) => eprintln!(
-            "The reboot failed, so the registration was removed. \
+            "The reboot failed, so {outcome}. \
              To reboot manually, register again with --dry-run first."
         ),
         Err(e) => eprintln!(

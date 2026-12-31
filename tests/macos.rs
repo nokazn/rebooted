@@ -3,8 +3,8 @@
 mod common;
 
 use common::{
-    assert_no_reboot, assert_received, assert_rollback_failure_reported, assert_rollback_reported,
-    assert_success, register_show, Sandbox,
+    assert_no_reboot, assert_received, assert_restore_reported, assert_rollback_failure_reported,
+    assert_rollback_reported, assert_success, register_show, Sandbox,
 };
 use std::fs;
 use std::path::Path;
@@ -183,6 +183,17 @@ fn missing_fallback_rolls_back() {
     let (sandbox, output) = reboot("mac_fallback_missing", Some(1), None);
     assert_rollback_reported(&output);
     assert!(!sandbox.path(PLIST).exists());
+}
+
+#[test]
+fn failed_reboot_restores_earlier_registration() {
+    let sandbox = sandbox("mac_restore");
+    assert_success(&sandbox.rebooted(&["--dry-run", "--label", "a", "--", "echo", "earlier"]));
+    let earlier = fs::read_to_string(sandbox.path(PLIST)).unwrap();
+
+    let output = sandbox.rebooted(&["--label", "a", "--", "echo", "later"]);
+    assert_restore_reported(&output);
+    assert_eq!(fs::read_to_string(sandbox.path(PLIST)).unwrap(), earlier);
 }
 
 #[test]

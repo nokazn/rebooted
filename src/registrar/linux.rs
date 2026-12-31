@@ -3,7 +3,7 @@ use std::process::Command;
 
 use crate::error::{Error, Result};
 
-use super::{Registrar, ServiceSpec};
+use super::{read_if_exists, Registrar, ServiceSpec};
 
 pub struct SystemdRegistrar;
 
@@ -53,18 +53,24 @@ impl SystemdRegistrar {
 }
 
 impl Registrar for SystemdRegistrar {
-    fn register(&self, spec: &ServiceSpec) -> Result<()> {
+    fn register(&self, spec: &ServiceSpec) -> Result<Option<Vec<u8>>> {
         let dir = Self::user_service_dir()?;
         std::fs::create_dir_all(&dir)?;
 
         let unit_path = Self::unit_path(&spec.label)?;
+        let earlier = read_if_exists(&unit_path)?;
         std::fs::write(&unit_path, Self::render_unit(spec))?;
 
         Self::systemctl_user(&["daemon-reload"])?;
         Self::systemctl_user(&["enable", &format!("rebooted-{}.service", spec.label)])?;
 
         eprintln!("Registered systemd user service: {}", unit_path.display());
-        Ok(())
+        Ok(earlier)
+    }
+
+    fn restore(&self, label: &str, earlier: &[u8]) -> Result<()> {
+        std::fs::write(Self::unit_path(label)?, earlier)?;
+        Self::systemctl_user(&["daemon-reload"])
     }
 
     fn unregister(&self, label: &str) -> Result<()> {
@@ -106,6 +112,14 @@ impl CrontabRegistrar {
         line.starts_with(b"@reboot ") && line.ends_with(trailer.as_bytes())
     }
 
+    /// Splits a crontab into the entries of `label` and all other lines.
+    fn split_entries(crontab: &[u8], label: &str) -> (Vec<u8>, Vec<u8>) {
+        let (entries, others): (Vec<&[u8]>, Vec<&[u8]>) = crontab
+            .split_inclusive(|&b| b == b'\n')
+            .partition(|line| Self::is_entry(line, label));
+        (entries.concat(), others.concat())
+    }
+
     // Bytes, not String: user lines may not be UTF-8 and must be written back unchanged.
     fn current_crontab() -> Result<Vec<u8>> {
         let output = Command::new("crontab").arg("-l").output()?;
@@ -133,7 +147,7 @@ impl CrontabRegistrar {
 }
 
 impl Registrar for CrontabRegistrar {
-    fn register(&self, spec: &ServiceSpec) -> Result<()> {
+    fn register(&self, spec: &ServiceSpec) -> Result<Option<Vec<u8>>> {
         let program = spec.program.display().to_string();
         let args: Vec<String> = spec.args.iter().map(|a| cron_quote(a)).collect();
         let cmd = format!("{} {}", cron_quote(&program), args.join(" "));
@@ -145,24 +159,22 @@ impl Registrar for CrontabRegistrar {
         let marker = Self::entry_marker(&spec.label);
         let entry = format!("@reboot {cmd} {marker}\n");
 
-        let mut crontab = Self::current_crontab()?;
-        crontab.extend_from_slice(entry.as_bytes());
-        Self::write_crontab(&crontab)?;
+        let crontab = Self::current_crontab()?;
+        let (earlier, _) = Self::split_entries(&crontab, &spec.label);
+        Self::write_crontab(&[&crontab, entry.as_bytes()].concat())?;
 
         eprintln!("Added @reboot crontab entry (label: {})", spec.label);
-        Ok(())
+        Ok((!earlier.is_empty()).then_some(earlier))
+    }
+
+    fn restore(&self, label: &str, earlier: &[u8]) -> Result<()> {
+        let (_, others) = Self::split_entries(&Self::current_crontab()?, label);
+        Self::write_crontab(&[&others, earlier].concat())
     }
 
     fn unregister(&self, label: &str) -> Result<()> {
-        let crontab = Self::current_crontab()?;
-        let filtered: Vec<u8> = crontab
-            .split_inclusive(|&b| b == b'\n')
-            .filter(|line| !Self::is_entry(line, label))
-            .flatten()
-            .copied()
-            .collect();
-        Self::write_crontab(&filtered)?;
-        Ok(())
+        let (_, others) = Self::split_entries(&Self::current_crontab()?, label);
+        Self::write_crontab(&others)
     }
 }
 
@@ -172,7 +184,7 @@ enum Backend {
 }
 
 impl Registrar for Backend {
-    fn register(&self, spec: &ServiceSpec) -> Result<()> {
+    fn register(&self, spec: &ServiceSpec) -> Result<Option<Vec<u8>>> {
         match self {
             Backend::Systemd(r) => r.register(spec),
             Backend::Crontab(r) => r.register(spec),
@@ -183,6 +195,13 @@ impl Registrar for Backend {
         match self {
             Backend::Systemd(r) => r.unregister(label),
             Backend::Crontab(r) => r.unregister(label),
+        }
+    }
+
+    fn restore(&self, label: &str, earlier: &[u8]) -> Result<()> {
+        match self {
+            Backend::Systemd(r) => r.restore(label, earlier),
+            Backend::Crontab(r) => r.restore(label, earlier),
         }
     }
 }
@@ -218,8 +237,17 @@ fn systemd_quote(s: &str) -> String {
 
 /// Quotes for `/bin/sh`, after cron has turned `\%` into `%`.
 fn cron_quote(s: &str) -> String {
-    // `\%` alone is not enough: cron pairs a backslash with the next character, so a
-    // backslash in `s` right before it would leave the `%` unescaped. The closing quote
-    // keeps them apart.
-    format!("'{}'", s.replace('\'', r"'\''").replace('%', r"'\%'"))
+    // cron pairs a backslash with the next character, so one right before `\%` would leave
+    // the `%` unescaped, and some crons turn `\\` into `\`. Reopening the quotes after every
+    // backslash keeps it away from both.
+    let escaped: String = s
+        .chars()
+        .map(|c| match c {
+            '\\' => r"\''".to_string(),
+            '\'' => r"'\''".to_string(),
+            '%' => r"'\%'".to_string(),
+            _ => c.to_string(),
+        })
+        .collect();
+    format!("'{escaped}'")
 }

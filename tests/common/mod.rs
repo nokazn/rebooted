@@ -1,8 +1,10 @@
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-/// A scratch home with fakes first on PATH, so no test can reach the real system.
+/// A scratch home whose `bin` is all of PATH. The system directories stay off it:
+/// they can hold the real systemctl and shutdown, which a removed fake would expose.
 pub struct Sandbox {
     root: PathBuf,
 }
@@ -19,6 +21,14 @@ impl Sandbox {
         for program in ["systemctl", "crontab", "launchctl", "osascript", "shutdown"] {
             sandbox.fake(program, "exit 1");
         }
+        for tool in ["sh", "cat", "echo", "true", "ln", "mkdir", "rm"] {
+            let real = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|dir| Path::new(dir).join(tool))
+                .find(|path| path.exists())
+                .unwrap_or_else(|| panic!("no {tool}"));
+            symlink(real, sandbox.path("bin").join(tool)).unwrap();
+        }
         sandbox
     }
 
@@ -26,21 +36,36 @@ impl Sandbox {
         self.root.join(relative)
     }
 
-    /// Installs an sh script as `program`; it can use `$SANDBOX`.
+    /// Installs an sh script as `program`; it can use `$SANDBOX`, and its calls are logged.
     pub fn fake(&self, program: &str, body: &str) {
         // Not fs::write: a test thread forking meanwhile would inherit the
         // writable fd, and running the script would then fail with ETXTBSY.
         let status = Command::new("/bin/sh")
             .args([
                 "-c",
-                r#"printf '#!/bin/sh\n%s\n' "$2" >"$1" && chmod +x "$1""#,
+                r#"printf '#!/bin/sh\necho "%s $*" >>"$SANDBOX/calls"\n%s\n' "$2" "$3" >"$1" &&
+                    chmod +x "$1""#,
             ])
             .arg("sh")
             .arg(self.path("bin").join(program))
-            .arg(body)
+            .args([program, body])
             .status()
             .unwrap();
         assert!(status.success(), "cannot install fake {program}");
+    }
+
+    /// Makes `program` impossible to start.
+    pub fn remove_fake(&self, program: &str) {
+        fs::remove_file(self.path("bin").join(program)).unwrap();
+    }
+
+    /// Whether a fake was called with exactly this command line.
+    pub fn called(&self, command_line: &str) -> bool {
+        self.calls().lines().any(|line| line == command_line)
+    }
+
+    pub fn calls(&self) -> String {
+        fs::read_to_string(self.path("calls")).unwrap_or_default()
     }
 
     /// A command that sees only the sandbox's environment.
@@ -48,10 +73,7 @@ impl Sandbox {
         let mut command = Command::new(program);
         command
             .env_clear()
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin", self.path("bin").display()),
-            )
+            .env("PATH", self.path("bin"))
             .env("HOME", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("SANDBOX", &self.root)

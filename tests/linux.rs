@@ -378,3 +378,134 @@ fn systemd_delivers_newline_and_tab() {
 fn systemd_delivers_other_special_characters() {
     assert_systemd_delivers("sd_special", &[";", "#", "a;b", ">x", "*", "-", "@", "é"]);
 }
+
+#[derive(Clone, Copy)]
+enum Backend {
+    Systemd,
+    Crontab,
+}
+
+const USER_CRONTAB: &str = "@daily /usr/bin/clean\n";
+const UNIT: &str = "config/systemd/user/rebooted-a.service";
+const ENABLED: &str = "config/systemd/user/default.target.wants/rebooted-a.service";
+
+/// Registers label `a` and reboots, with `systemctl reboot` and `shutdown` exiting as
+/// given; a `shutdown` of None cannot be started.
+fn reboot(
+    name: &str,
+    backend: Backend,
+    systemctl: i32,
+    shutdown: Option<i32>,
+) -> (Sandbox, Output) {
+    let sandbox = with_crontab(name, USER_CRONTAB);
+    // enable and disable manage the symlink, so a unit deleted without disabling shows.
+    let user_session = match backend {
+        Backend::Crontab => "exit 1",
+        Backend::Systemd => {
+            r#"units=$XDG_CONFIG_HOME/systemd/user
+case "$2" in
+enable) mkdir -p "$units/default.target.wants" &&
+    ln -sf "$units/rebooted-a.service" "$units/default.target.wants/" ;;
+disable) rm -f "$units/default.target.wants/rebooted-a.service" ;;
+esac"#
+        }
+    };
+    sandbox.fake(
+        "systemctl",
+        &format!("[ \"$1\" = reboot ] && exit {systemctl}\n{user_session}"),
+    );
+    match shutdown {
+        Some(code) => sandbox.fake("shutdown", &format!("exit {code}")),
+        None => sandbox.remove_fake("shutdown"),
+    }
+    let output = sandbox.rebooted(&["--label", "a", "--", "echo", "hi"]);
+    assert!(sandbox.called("systemctl reboot"), "{}", sandbox.calls());
+    (sandbox, output)
+}
+
+fn assert_registered(sandbox: &Sandbox, backend: Backend) {
+    match backend {
+        Backend::Systemd => {
+            assert!(sandbox.path(UNIT).exists());
+            assert!(sandbox.path(ENABLED).exists());
+        }
+        Backend::Crontab => {
+            let crontab = crontab(sandbox);
+            assert!(crontab.starts_with(USER_CRONTAB), "{crontab}");
+            assert!(crontab.ends_with(" # rebooted:a\n"), "{crontab}");
+        }
+    }
+}
+
+fn assert_reboots(name: &str, backend: Backend) {
+    let (sandbox, output) = reboot(name, backend, 0, Some(0));
+    assert_success(&output);
+    assert!(!sandbox.calls().contains("shutdown"), "{}", sandbox.calls());
+    assert_registered(&sandbox, backend);
+}
+
+fn assert_falls_back(name: &str, backend: Backend) {
+    let (sandbox, output) = reboot(name, backend, 1, Some(0));
+    assert_success(&output);
+    assert!(sandbox.called("shutdown -r now"), "{}", sandbox.calls());
+    assert_registered(&sandbox, backend);
+}
+
+fn assert_rolls_back(name: &str, backend: Backend, shutdown: Option<i32>) {
+    let (sandbox, output) = reboot(name, backend, 1, shutdown);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "reported success: {stderr}");
+    if shutdown.is_some() {
+        assert!(sandbox.called("shutdown -r now"), "{}", sandbox.calls());
+    }
+    assert_eq!(crontab(&sandbox), USER_CRONTAB);
+    // symlink_metadata also sees a dangling link, which exists() would miss.
+    for path in [UNIT, ENABLED] {
+        assert!(sandbox.path(path).symlink_metadata().is_err(), "{path}");
+    }
+    let message = stderr.to_lowercase();
+    assert!(
+        message.contains("registration") && message.contains("removed"),
+        "rollback not reported: {stderr}"
+    );
+}
+
+#[test]
+fn systemd_reboot_success_keeps_registration() {
+    assert_reboots("sd_reboot", Backend::Systemd);
+}
+
+#[test]
+fn crontab_reboot_success_keeps_registration() {
+    assert_reboots("cron_reboot", Backend::Crontab);
+}
+
+#[test]
+fn systemd_fallback_success_keeps_registration() {
+    assert_falls_back("sd_fallback", Backend::Systemd);
+}
+
+#[test]
+fn crontab_fallback_success_keeps_registration() {
+    assert_falls_back("cron_fallback", Backend::Crontab);
+}
+
+#[test]
+fn systemd_failed_fallback_rolls_back() {
+    assert_rolls_back("sd_fallback_fails", Backend::Systemd, Some(1));
+}
+
+#[test]
+fn crontab_failed_fallback_rolls_back() {
+    assert_rolls_back("cron_fallback_fails", Backend::Crontab, Some(1));
+}
+
+#[test]
+fn systemd_missing_fallback_rolls_back() {
+    assert_rolls_back("sd_fallback_missing", Backend::Systemd, None);
+}
+
+#[test]
+fn crontab_missing_fallback_rolls_back() {
+    assert_rolls_back("cron_fallback_missing", Backend::Crontab, None);
+}

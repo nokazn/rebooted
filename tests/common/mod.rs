@@ -103,3 +103,43 @@ pub fn assert_rollback_reported(output: &Output) {
         "rollback not reported: {stderr}"
     );
 }
+
+pub fn assert_no_reboot(sandbox: &Sandbox) {
+    let calls = sandbox.calls();
+    for reboot in ["systemctl reboot", "osascript", "shutdown"] {
+        assert!(!calls.contains(reboot), "{calls}");
+    }
+}
+
+/// Registers, without rebooting, a command that prints its arguments for `assert_received`.
+pub fn register_show(sandbox: &Sandbox, options: &[&str], args: &[&str]) {
+    sandbox.fake("show", r#"for arg; do printf '<%s>\n' "$arg"; done"#);
+    assert_success(&sandbox.rebooted(&[&["--dry-run"], options, &["--", "show"], args].concat()));
+    assert_no_reboot(sandbox);
+}
+
+pub fn assert_received(output: &Output, args: &[&str], registered: &str) {
+    let expected: String = args.iter().map(|arg| format!("<{arg}>\n")).collect();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected,
+        "registered: {registered}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_success(output);
+}
+
+pub fn assert_rollback_failure_reported(output: &Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "reported success: {stderr}");
+    let message = stderr.to_lowercase();
+    // On one line, because the reboot's own error also says "failed".
+    let removal_failed = message
+        .lines()
+        .any(|line| line.contains("removing the registration") && line.contains("failed"));
+    assert!(
+        removal_failed && message.contains("may still run"),
+        "failed rollback not reported: {stderr}"
+    );
+    assert!(!message.contains("removed"), "claims removal: {stderr}");
+}

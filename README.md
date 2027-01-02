@@ -25,6 +25,8 @@ With Nix (flakes enabled):
 nix profile install github:nokazn/rebooted
 ```
 
+Prebuilt binaries for macOS and Linux are also available on [GitHub Releases](https://github.com/nokazn/rebooted/releases).
+
 ## Usage
 
 ```sh
@@ -87,6 +89,17 @@ just build  # Build
 just check  # Check formatting, lint and test
 just fmt    # Apply formatting
 ```
+
+## Release
+
+Update `version` in `Cargo.toml` and `Cargo.lock`, merge it to `main`, and push a tag for that version. [dist](https://github.com/axodotdev/cargo-dist) then builds the binaries and creates a GitHub release.
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+`.github/workflows/release.yml` is generated. Edit `dist-workspace.toml` and run `dist generate` instead of editing it.
 
 ## License
 
